@@ -1,0 +1,4 @@
+atproto>=0.0.65
+multiformats>=0.3.0
+requests>=2.32.0
+Pillow>=10.4.0
