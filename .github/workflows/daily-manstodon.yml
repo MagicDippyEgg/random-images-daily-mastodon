@@ -1,10 +1,8 @@
-name: Daily Bluesky Image
+name: Daily Mastodon Image
 
 on:
   schedule:
-    # Runs daily at 22:10 UTC.
-    # GitHub cron is UTC. :contentReference[oaicite:5]{index=5}
-    # Melbourne is usually UTC+11 in summer, so 22:10 UTC is about 09:10 next day in Melbourne.
+    # Same time as your Bluesky workflow
     - cron: "10 22 * * *"
   workflow_dispatch:
 
@@ -28,9 +26,10 @@ jobs:
 
       - name: Run bot
         env:
-          BSKY_HANDLE: ${{ secrets.BSKY_HANDLE }}
-          BSKY_APP_PASSWORD: ${{ secrets.BSKY_APP_PASSWORD }}
+          MASTODON_BASE_URL: ${{ secrets.MASTODON_BASE_URL }}
+          MASTODON_ACCESS_TOKEN: ${{ secrets.MASTODON_ACCESS_TOKEN }}
           # Optional:
-          # BSKY_PDS: ${{ secrets.BSKY_PDS }}
+          # MASTODON_VISIBILITY: public
+          # MASTODON_LANGUAGE: en
         run: |
           python bot.py
