@@ -1,111 +1,111 @@
 import os
 import io
+import time
 import random
 import datetime
 import requests
 from PIL import Image
 from mastodon import Mastodon, MastodonError
 
+
+# ---------------- CONFIG ---------------- #
+
 common_resolutions = [
-    (1920, 1080),  # 16:9 (FHD)
-    (1280, 720),   # 16:9 (HD)
-    (1024, 768),   # 4:3
-    (600, 800),    # 3:4 (Portrait)
-    (800, 600),    # 4:3 (Landscape)
-    (800, 800),    # 1:1 (Square)
-    (1600, 900)    # 16:9
+    (1920, 1080),
+    (1280, 720),
+    (1600, 900),
+    (2560, 1440),
+
+    (800, 800),
+    (1080, 1080),
+    (1200, 1200),
+
+    (1024, 768),
+    (800, 600),
+    (1440, 1080),
+
+    (1080, 720),
+    (1200, 800),
+
+    (1080, 1920),
+    (720, 1280),
+
+    (600, 800),
+    (768, 1024),
+
+    (1080, 1350)
 ]
 
 PICSUM_BASE = "https://picsum.photos"
 
-# Mastodon instance limits vary. Your old bot targeted ~1MB, which is safe basically everywhere.
-# Keep that behavior.
 MAX_BYTES = 1_000_000
 TARGET_MAX_BYTES = 950_000
 
 
-def download_random_picsum(width: int, height: int, timeout_s: int = 30) -> tuple[bytes, str]:
-    """
-    Downloads a random image from Picsum at the requested resolution.
-    Picsum typically redirects to a specific image URL; we keep the final URL for attribution.
-    """
+# ---------------- IMAGE DOWNLOAD ---------------- #
+
+def download_random_picsum(width: int, height: int, retries: int = 3):
     url = f"{PICSUM_BASE}/{width}/{height}"
-    resp = requests.get(url, timeout=timeout_s, allow_redirects=True)
-    resp.raise_for_status()
-    final_url = resp.url
-    return resp.content, final_url
+
+    for attempt in range(retries + 1):
+        try:
+            resp = requests.get(url, timeout=30, allow_redirects=True)
+            resp.raise_for_status()
+            return resp.content, resp.url
+
+        except requests.RequestException as e:
+            if attempt == retries:
+                raise RuntimeError(f"Failed to download image: {e}")
+
+            # Exponential backoff: waits 2s, 4s, 6s...
+            print(f"Download attempt {attempt + 1} failed: {e}. Retrying...")
+            time.sleep(2 * (attempt + 1))
 
 
-def convert_and_compress_to_jpeg(img_bytes: bytes, width: int, height: int) -> bytes:
-    """
-    Converts to RGB JPEG, resizes to exact dimensions, and compresses until under limit.
-    Re-saving also strips metadata.
-    """
+# ---------------- IMAGE PROCESSING ---------------- #
+
+def compress_image(img_bytes: bytes, width: int, height: int) -> bytes:
     img = Image.open(io.BytesIO(img_bytes))
-
     img = img.convert("RGB")
+
     if img.size != (width, height):
         img = img.resize((width, height), Image.LANCZOS)
 
-    for quality in [95, 92, 90, 88, 85, 82, 80, 78, 75, 72, 70, 65, 60, 55, 50]:
-        out = io.BytesIO()
-        img.save(out, format="JPEG", quality=quality, optimize=True, progressive=True)
-        data = out.getvalue()
+    qualities = [95, 90, 85, 80, 75, 70, 65, 60, 55]
+
+    for q in qualities:
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", quality=q, optimize=True, progressive=True)
+        data = buf.getvalue()
         if len(data) <= TARGET_MAX_BYTES:
             return data
 
+    # fallback: downscale
     scale = 0.9
     for _ in range(5):
-        new_w = max(1, int(width * scale))
-        new_h = max(1, int(height * scale))
-        tmp = img.resize((new_w, new_h), Image.LANCZOS)
-        for quality in [80, 75, 70, 65, 60, 55]:
-            out = io.BytesIO()
-            tmp.save(out, format="JPEG", quality=quality, optimize=True, progressive=True)
-            data = out.getvalue()
+        new_size = (int(width * scale), int(height * scale))
+        resized = img.resize(new_size, Image.LANCZOS)
+
+        for q in [80, 70, 60, 50]:
+            buf = io.BytesIO()
+            resized.save(buf, format="JPEG", quality=q, optimize=True)
+            data = buf.getvalue()
             if len(data) <= TARGET_MAX_BYTES:
                 return data
+
         scale *= 0.9
 
-    raise RuntimeError("Could not compress image under the size limit.")
+    raise RuntimeError("Could not compress image under limit")
 
 
-def main():
-    base_url = os.environ.get("MASTODON_BASE_URL", "").strip()
-    access_token = os.environ.get("MASTODON_ACCESS_TOKEN", "").strip()
+# ---------------- MASTODON POSTING ---------------- #
 
-    # Optional settings
-    visibility = os.environ.get("MASTODON_VISIBILITY", "public").strip().lower()
-    language = os.environ.get("MASTODON_LANGUAGE", "en").strip()
-
-    if not base_url or not access_token:
-        raise RuntimeError("Missing MASTODON_BASE_URL or MASTODON_ACCESS_TOKEN environment variables.")
-
-    if visibility not in {"public", "unlisted", "private", "direct"}:
-        raise RuntimeError("MASTODON_VISIBILITY must be one of: public, unlisted, private, direct")
-
-    width, height = random.choice(common_resolutions)
-
-    raw_bytes, final_url = download_random_picsum(width, height)
-    jpeg_bytes = convert_and_compress_to_jpeg(raw_bytes, width, height)
-
-    if len(jpeg_bytes) > MAX_BYTES:
-        raise RuntimeError(f"Image is still too large: {len(jpeg_bytes)} bytes")
-
-    mastodon = Mastodon(
-        access_token=access_token,
-        api_base_url=base_url
-    )
-
-    today_utc = datetime.datetime.utcnow().strftime("%Y-%m-%d")
-    text = f"Daily random image {today_utc}\n{width}x{height}\nSource: {final_url}"
-    alt = f"Random photo placeholder at {width} by {height} resolution."
-
+def post_to_mastodon(mastodon: Mastodon, text: str, image_bytes: bytes, alt_text: str, visibility: str, language: str):
     try:
         media = mastodon.media_post(
-            media_file=io.BytesIO(jpeg_bytes),
+            media_file=io.BytesIO(image_bytes),
             mime_type="image/jpeg",
-            description=alt
+            description=alt_text
         )
 
         mastodon.status_post(
@@ -118,7 +118,43 @@ def main():
     except MastodonError as e:
         raise RuntimeError(f"Mastodon API error: {e}") from e
 
-    print("Posted successfully:", width, height, final_url, "bytes:", len(jpeg_bytes), "visibility:", visibility)
+
+# ---------------- MAIN ---------------- #
+
+def main():
+    base_url = os.environ.get("MASTODON_BASE_URL", "").strip()
+    access_token = os.environ.get("MASTODON_ACCESS_TOKEN", "").strip()
+
+    visibility = os.environ.get("MASTODON_VISIBILITY", "public").strip().lower()
+    language = os.environ.get("MASTODON_LANGUAGE", "en").strip()
+
+    if not base_url or not access_token:
+        raise RuntimeError("Missing MASTODON_BASE_URL or MASTODON_ACCESS_TOKEN")
+
+    if visibility not in {"public", "unlisted", "private", "direct"}:
+        raise RuntimeError("MASTODON_VISIBILITY must be one of: public, unlisted, private, direct")
+
+    width, height = random.choice(common_resolutions)
+
+    raw_img, source_url = download_random_picsum(width, height)
+    final_img = compress_image(raw_img, width, height)
+
+    if len(final_img) > MAX_BYTES:
+        raise RuntimeError("Image still too large after compression")
+
+    mastodon = Mastodon(
+        access_token=access_token,
+        api_base_url=base_url
+    )
+
+    date = datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%d")
+
+    text = f"Daily random image {date}\n{width}x{height}\nSource: {source_url}"
+    alt = f"Random image at {width} by {height} resolution."
+
+    post_to_mastodon(mastodon, text, final_img, alt, visibility, language)
+
+    print("Posted successfully:", width, height, len(final_img), "bytes", "visibility:", visibility)
 
 
 if __name__ == "__main__":
